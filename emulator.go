@@ -24,6 +24,8 @@ type Emulator struct {
 
 	// The terminal's indexed 256 colors.
 	colors [256]color.Color
+	// rgb holds the 24-bit colors programs used last.
+	rgb [64]color.Color
 
 	// Both main and alt screens and a pointer to the currently active screen.
 	scrs [2]Screen
@@ -63,6 +65,9 @@ type Emulator struct {
 	// The ANSI parser to use.
 	parser *ansi.Parser
 	cb     Callbacks
+	// params is scratch space for the parameters of a sequence that goes
+	// around the parser.
+	params [parser.MaxParamsSize]ansi.Param
 
 	// The terminal's icon name and title.
 	iconName, title string
@@ -318,8 +323,9 @@ func (e *Emulator) Write(p []byte) (n int, err error) {
 	}
 
 	for i := 0; i < len(p); {
-		// Text and control characters outside of any sequence are most of the
-		// input. They go around the parser, which takes one byte at a time.
+		// Text, control characters and CSI sequences outside of any other are
+		// nearly all of the input. They go around the parser, which takes one
+		// byte at a time.
 		if !e.reference && e.parser.State() == parser.GroundState {
 			if n := e.writeGround(p[i:]); n > 0 {
 				i += n
@@ -348,7 +354,7 @@ func (e *Emulator) writeGround(p []byte) int {
 		e.printASCII(p[:n], settles(p[n:]))
 		return n
 	case b == ansi.ESC:
-		return 0
+		return e.writeCsi(p)
 	case b < ansi.SP:
 		e.handleControl(b)
 		return 1

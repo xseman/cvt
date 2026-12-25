@@ -102,6 +102,11 @@ func (e *Emulator) repeatPreviousCharacter(n int) {
 	if e.lastChar == 0 {
 		return
 	}
+	if n > 1 && isolatedRune(e.lastChar) {
+		// Only what comes after the last one may join it.
+		e.printIsolated(e.lastChar, n-1)
+		n = 1
+	}
 	for range n {
 		e.handlePrint(e.lastChar)
 	}
