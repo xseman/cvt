@@ -421,6 +421,9 @@ func (s *Screen) fillCells(c *uv.Cell, y, x0, x1 int) {
 	}
 
 	if plain {
+		if x1 == len(line) {
+			s.used[y] = min(s.used[y], x0)
+		}
 		return
 	}
 	s.markUsed(y, x1)
