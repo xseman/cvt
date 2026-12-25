@@ -102,6 +102,8 @@ func (e *Emulator) repeatPreviousCharacter(n int) {
 	if e.lastChar == 0 {
 		return
 	}
+	// A program may ask for a billion. More than fill the screen only take time.
+	n = min(n, e.Width()*e.Height())
 	if n > 1 && isolatedRune(e.lastChar) {
 		// Only what comes after the last one may join it.
 		e.printIsolated(e.lastChar, n-1)

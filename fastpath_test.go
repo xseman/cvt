@@ -379,3 +379,14 @@ func checkUsedBounds(e *Emulator) string {
 	}
 	return ""
 }
+
+// TestRepeatBillions checks that a count far past the screen's size is cut to
+// it: writing them all took minutes.
+func TestRepeatBillions(t *testing.T) {
+	for _, e := range []*Emulator{NewEmulator(4, 2), newReferenceEmulator(4, 2)} {
+		_, _ = e.WriteString("a\x1b[1000000000b")
+		if got := e.String(); got != "aaaa\na" {
+			t.Fatalf("got %q", got)
+		}
+	}
+}
