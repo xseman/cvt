@@ -44,9 +44,17 @@ func (se *SafeEmulator) Resize(w, h int) {
 
 // Render renders the emulator's current state in a concurrency-safe manner.
 func (se *SafeEmulator) Render() string {
-	se.mu.RLock()
-	defer se.mu.RUnlock()
+	se.mu.Lock() // it keeps the lines rendered
+	defer se.mu.Unlock()
 	return se.Emulator.Render()
+}
+
+// RenderLine renders a line of the emulator's current state in a
+// concurrency-safe manner.
+func (se *SafeEmulator) RenderLine(y int) string {
+	se.mu.Lock()
+	defer se.mu.Unlock()
+	return se.Emulator.RenderLine(y)
 }
 
 // SetCell sets a cell in the emulator in a concurrency-safe manner.
@@ -143,8 +151,8 @@ func (se *SafeEmulator) IndexedColor(index int) color.Color {
 
 // Touched returns the touched lines in a concurrency-safe manner.
 func (se *SafeEmulator) Touched() []*uv.LineData {
-	se.mu.RLock()
-	defer se.mu.RUnlock()
+	se.mu.Lock() // it may add the lines scrolled
+	defer se.mu.Unlock()
 	return se.Emulator.Touched()
 }
 

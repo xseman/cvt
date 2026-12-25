@@ -1,6 +1,7 @@
 package cvt
 
 import (
+	"encoding/binary"
 	"unicode/utf8"
 
 	uv "github.com/charmbracelet/ultraviolet"
@@ -73,6 +74,34 @@ func (e *Emulator) handlePrint(r rune) {
 	}
 
 	e.grapheme = utf8.AppendRune(e.grapheme, r)
+}
+
+// printIsolated prints an isolated character n times, when nothing after it can
+// join it.
+func (e *Emulator) printIsolated(r rune, n int) {
+	if len(e.grapheme) > 0 {
+		// It joins no isolated or ASCII character before it either; any other
+		// may take it, and the segmenter tells.
+		prev, size := utf8.DecodeRune(e.grapheme)
+		if size != len(e.grapheme) || !printableASCII(prev) && !isolatedRune(prev) {
+			e.grapheme = utf8.AppendRune(e.grapheme, r)
+			n--
+		}
+		e.flushGrapheme()
+	}
+
+	c := &e.isolated[r%rune(len(e.isolated))]
+	if c.r != r {
+		var buf [utf8.UTFMax]byte
+		c.r, c.clusterInfo = r, e.cluster(utf8.AppendRune(buf[:0], r), -1)
+	}
+	if c.width == 1 && e.runs() {
+		e.printRun(nil, c.content, n)
+		return
+	}
+	for range n {
+		e.handleGrapheme(c.content, c.width)
+	}
 }
 
 // flushGrapheme flushes the current grapheme buffer, if any, and handles the
@@ -154,67 +183,104 @@ var asciiStrings = func() (s [128]string) {
 	return s
 }()
 
+// asciiRun returns how many bytes at the start of p are printable ASCII.
+func asciiRun(p []byte) int {
+	n := 0
+	for ; n+8 <= len(p); n += 8 {
+		// Eight bytes at once: the high bit of a byte ends up set when it is
+		// below SP, DEL or not ASCII. A byte that isn't may carry into the
+		// ones after it, which only matters once there is one.
+		w := binary.LittleEndian.Uint64(p[n:])
+		if (w|(w-0x2020202020202020)|(w+0x0101010101010101))&0x8080808080808080 != 0 {
+			break
+		}
+	}
+	for n < len(p) && printableASCII(rune(p[n])) {
+		n++
+	}
+	return n
+}
+
 // printASCII prints a run of printable ASCII characters received in the
 // ground state. It does what calling [Emulator.handlePrint] for each of them
-// does, but writes the cells straight into the screen.
-func (e *Emulator) printASCII(run []byte) {
+// does, but writes the cells straight into the screen. Unless what follows
+// settles it, the last character is held back, as a combining mark may come.
+func (e *Emulator) printASCII(run []byte, settled bool) {
 	// No ASCII character extends the cluster before it, so whatever is
 	// pending is complete.
-	e.flushGrapheme()
-
-	// The last character is held back like handlePrint does, since a
-	// combining mark may follow it.
-	last := len(run) - 1
-	if last > 0 {
-		e.printASCIICells(run[:last])
+	if len(e.grapheme) > 0 {
+		e.flushGrapheme()
 	}
+
+	if settled {
+		e.printASCIICells(run)
+		return
+	}
+	last := len(run) - 1
+	e.printASCIICells(run[:last])
 	e.grapheme = append(e.grapheme[:0], run[last])
 }
 
 // printASCIICells prints printable ASCII characters, each in its own cell.
 func (e *Emulator) printASCIICells(chars []byte) {
-	scr := e.scr
-	width := scr.Width()
-	if e.gsingle != 0 || e.charsets[e.gl] != nil || width <= 0 {
-		// Character set mappings apply, or there are no cells to write.
+	if len(chars) == 0 {
+		return
+	}
+
+	if e.charsets[e.gl] != nil || !e.runs() {
 		for _, c := range chars {
 			e.handleGrapheme(asciiStrings[c], 1)
 		}
 		return
 	}
 
-	awm := e.autoWrap
-	cell := uv.Cell{Width: 1, Style: scr.cursorPen(), Link: scr.cursorLink()}
-	for _, c := range chars {
-		x, y := scr.CursorPosition()
+	e.lastChar = rune(chars[len(chars)-1])
+	e.printRun(chars, "", len(chars))
+}
+
+// printRun prints characters one column wide at a cursor that is in the
+// screen: the bytes of text, or n times cluster when text is nil.
+func (e *Emulator) printRun(text []byte, cluster string, n int) {
+	scr, awm, width := e.scr, e.autoWrap, e.scr.Width()
+	x, y := scr.CursorPosition()
+	for n > 0 {
 		if e.atPhantom && awm {
 			e.index()
 			_, y = scr.CursorPosition()
 			x = 0
 		}
 
-		cell.Content = asciiStrings[c]
-		if y < len(scr.buf.Lines) && x < len(scr.buf.Lines[y]) && scr.buf.Lines[y][x].Width == 1 {
-			// Overwriting a narrow cell needs none of the fixups for wide
-			// cells, and only marks the line changed when the cell changes.
-			if old := &scr.buf.Lines[y][x]; !old.Equal(&cell) {
-				*old = cell
-				scr.buf.TouchLine(x, y, 1)
-			}
-			scr.markUsed(y, x+1)
+		fit := min(n, width-x)
+		if text != nil {
+			scr.setRun(x, y, text[:fit], "", fit)
+			text = text[fit:]
 		} else {
-			// This also covers a cursor left outside of the screen, by a
-			// resize or a restored cursor, where nothing is written.
-			scr.SetCell(x, y, &cell)
+			scr.setRun(x, y, nil, cluster, fit)
 		}
+		n -= fit
+		x += fit
 
-		e.atPhantom = awm && x >= width-1
-		if !e.atPhantom {
-			x++
+		e.atPhantom = awm && x >= width
+		if x >= width {
+			x = width - 1
+			if !awm && n > 0 {
+				// The rest goes in the last cell, one over another.
+				if text != nil {
+					text = text[n-1:]
+				}
+				n = 1
+			}
 		}
-		scr.setCursor(x, y, false)
+		scr.cur.X, scr.cur.Y = x, y
 	}
-	e.lastChar = rune(chars[len(chars)-1])
+}
+
+// runs reports whether printRun may print: no character set mapping applies,
+// the cursor is in the screen, which it may not be after a resize or restored
+// there, and the host does not follow each move of it.
+func (e *Emulator) runs() bool {
+	x, y := e.scr.CursorPosition()
+	return e.gsingle == 0 && x < e.scr.Width() && y < e.scr.Height() && e.scr.cb.CursorPosition == nil
 }
 
 // handleGrapheme handles UTF-8 graphemes.

@@ -1,6 +1,8 @@
 package cvt
 
 import (
+	"strings"
+
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/exp/ordered"
 )
@@ -17,19 +19,29 @@ type Screen struct {
 	scroll uv.Rectangle
 	// scrollback is the scrollback buffer for lines scrolled off the top.
 	scrollback *Scrollback
-	// rotate and rotateUsed are scratch space for moving lines.
-	rotate     []uv.Line
-	rotateUsed []int
+	// rotate, rotateUsed and rotateTexts are scratch space for moving lines.
+	rotate      []uv.Line
+	rotateUsed  []int
+	rotateTexts []*rowText
+	// blank is the cell blankCell returns.
+	blank uv.Cell
 	// reference makes the screen use the plain cell by cell implementations
 	// instead of the fast paths, for tests to compare them.
 	reference bool
 	// used holds, for each line, a bound on the columns that can hold a
-	// character: every cell at or past used[y] is [uv.EmptyCell]. Scrollback
+	// character, at most the width: every cell at or past used[y] is [uv.EmptyCell]. Scrollback
 	// and blanking lines use it to skip the empty cells instead of going
 	// over the whole line, which for the short lines of most output is most
 	// of the work. Every write marks the columns it may change, and anything
 	// unusual marks the whole line.
 	used []int
+	// texts holds the text of each line, which moves with it. Every write to
+	// a line goes through its text too.
+	texts []*rowText
+	// scrolled is the lines moved by scrolling and not in the buffer's
+	// touched lines yet. Output scrolls the same region line after line, and
+	// marking all of it each time costs more than moving it.
+	scrolledTop, scrolledBottom int
 }
 
 // NewScreen creates a new screen.
@@ -40,7 +52,41 @@ func NewScreen(w, h int) *Screen {
 	}
 	s.scroll = s.buf.Bounds()
 	s.used = make([]int, h)
+	s.texts = newRowTexts(h)
 	return &s
+}
+
+// newRowTexts returns the texts of n blank lines.
+func newRowTexts(n int) []*rowText {
+	all := make([]rowText, n)
+	texts := make([]*rowText, n)
+	for y := range texts {
+		texts[y] = &all[y]
+	}
+	return texts
+}
+
+// Render returns the screen as a string with styles and links encoded as ANSI
+// escape codes, a line per row.
+func (s *Screen) Render() string {
+	var b strings.Builder
+	for y := range s.buf.Lines {
+		if y > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(s.RenderLine(y))
+	}
+	return b.String()
+}
+
+// RenderLine returns line y as a string with styles and links encoded as ANSI
+// escape codes, the blanks at its end included. The string is kept until the
+// line changes, so rendering a line again costs nothing.
+func (s *Screen) RenderLine(y int) string {
+	if y < 0 || y >= len(s.texts) {
+		return ""
+	}
+	return s.texts[y].render(s.buf.Lines[y], s.used[y])
 }
 
 // Reset resets the screen.
@@ -49,10 +95,18 @@ func NewScreen(w, h int) *Screen {
 func (s *Screen) Reset() {
 	s.buf.Clear()
 	clear(s.used)
+	s.cutTexts()
 	s.cur = Cursor{}
 	s.saved = Cursor{}
 	s.scroll = s.buf.Bounds()
-	s.buf.Touched = nil
+	s.ClearTouched()
+}
+
+// cutTexts records that every line may have changed.
+func (s *Screen) cutTexts() {
+	for _, t := range s.texts {
+		t.cutAll(s.buf.Width())
+	}
 }
 
 // Bounds returns the bounds of the screen.
@@ -62,25 +116,156 @@ func (s *Screen) Bounds() uv.Rectangle {
 
 // Touched returns touched lines in the screen buffer.
 func (s *Screen) Touched() []*uv.LineData {
+	s.touchScrolled()
 	return s.buf.Touched
 }
 
 // ClearTouched clears the touched state.
 func (s *Screen) ClearTouched() {
 	s.buf.Touched = nil
+	s.scrolledTop, s.scrolledBottom = 0, 0
 }
 
-// CellAt returns the cell at the given x, y position.
+// CellAt returns the cell at the given x, y position. The cell is the screen's
+// own: change it with [Screen.SetCell], or the screen renders the old one.
 func (s *Screen) CellAt(x int, y int) *uv.Cell {
 	return s.buf.CellAt(x, y)
 }
 
 // SetCell sets the cell at the given x, y position.
 func (s *Screen) SetCell(x, y int, c *uv.Cell) {
-	s.buf.SetCell(x, y, c)
-	if c != nil {
-		s.markUsed(y, x+max(c.Width, 1))
+	if y < 0 || y >= len(s.buf.Lines) || x < 0 || x >= len(s.buf.Lines[y]) {
+		return
 	}
+
+	line, end, t := s.buf.Lines[y], x+1, s.texts[y]
+	if c != nil {
+		end = min(x+max(c.Width, 1), len(line))
+	}
+	halved := line[x].Width == 0 // over the second half of a wide cell, which blanks the first
+	changed := x
+	if c != nil && !halved && line[x] == *c && (end == x+1 || end == x+c.Width && allZero(line[x+1:end])) {
+		changed = end
+	}
+
+	if c != nil && !halved && !s.reference && end == x+c.Width && (end == len(line) || line[end].Width != 0) {
+		// The cell fits and cuts no wide cell in half.
+		if changed < end {
+			line[x] = *c
+			clear(line[x+1 : end])
+			s.buf.TouchLine(x, y, end-x)
+			t.tail = max(t.tail, end)
+		}
+	} else {
+		s.buf.SetCell(x, y, c)
+		t.tail = len(line)
+	}
+	if c != nil {
+		s.markUsed(y, end)
+	}
+
+	if halved {
+		t.cut(0)
+	} else if changed < end {
+		t.cut(changed)
+	}
+	t.set(line, x, end)
+}
+
+// setRun sets the cells from x, y on to a run of characters one column wide in
+// the cursor's style: the bytes of text, printable ASCII, or n times cluster
+// when text is nil. The run fits in the line.
+func (s *Screen) setRun(x, y int, text []byte, cluster string, n int) {
+	line, end := s.buf.Lines[y], x+n
+	cells := line[x:end]
+	style, link := &s.cur.Pen, &s.cur.Link
+
+	first, last := 0, n-1 // the first and the last cell that change
+	if x >= s.used[y] {   // over empty cells, which a plain run only gives text
+		plain := style.IsZero() && link.IsZero()
+		for i := range cells {
+			if text != nil {
+				cluster = asciiStrings[text[i]]
+			}
+			cells[i].Content = cluster
+			if !plain {
+				cells[i].Style, cells[i].Link = *style, *link
+			}
+		}
+	} else {
+		if line[x].Width == 0 || end < len(line) && line[end].Width == 0 {
+			s.setRunCells(x, y, text, cluster, n) // a wide cell cut in half
+			return
+		}
+		first, last = rewrite(cells, text, cluster, style, link)
+	}
+
+	t := s.texts[y]
+	if last >= 0 {
+		s.buf.TouchLine(x+first, y, last-first+1)
+		t.cut(x + first)
+		t.tail = max(t.tail, x+last+1)
+	}
+	s.markUsed(y, end)
+	if text != nil {
+		t.setText(line, x, text, style, link)
+	} else {
+		t.setSame(line, x, end)
+	}
+}
+
+// rewrite sets the cells to a run as setRun does, and returns the first and
+// the last one that changed: len(cells) and -1 when none did.
+func rewrite(cells uv.Line, text []byte, cluster string, style *uv.Style, link *uv.Link) (first, last int) {
+	first, last = len(cells), -1
+	for i := range cells {
+		if text != nil {
+			cluster = asciiStrings[text[i]]
+		}
+		// A cell is 112 bytes, most of them the style and the link:
+		// repainting in the same colors leaves those alone.
+		c := &cells[i]
+		styled := sameStyle(&c.Style, style) && c.Link == *link
+		if styled && c.Width == 1 && c.Content == cluster {
+			continue
+		}
+		c.Content, c.Width = cluster, 1
+		if !styled {
+			c.Style, c.Link = *style, *link
+		}
+		first, last = min(first, i), i
+	}
+	return first, last
+}
+
+// setRunCells is setRun one cell at a time.
+func (s *Screen) setRunCells(x, y int, text []byte, cluster string, n int) {
+	cell := uv.Cell{Content: cluster, Width: 1, Style: s.cur.Pen, Link: s.cur.Link}
+	for i := range n {
+		if text != nil {
+			cell.Content = asciiStrings[text[i]]
+		}
+		s.SetCell(x+i, y, &cell)
+	}
+}
+
+// sameStyle reports whether two styles are written alike. [uv.Style.Equal] also
+// takes a color of the palette for the 24-bit one it stands for, which a
+// terminal with a theme does not.
+func sameStyle(a, b *uv.Style) bool {
+	return a.Attrs == b.Attrs && a.Underline == b.Underline &&
+		a.Fg == b.Fg && a.Bg == b.Bg && a.UnderlineColor == b.UnderlineColor
+}
+
+// allZero reports whether the cells are all zero, as those after the first of
+// a wide cell are.
+func allZero(cells uv.Line) bool {
+	for i := range cells {
+		if !cells[i].IsZero() {
+			return false
+		}
+	}
+	return true
 }
 
 // markUsed records that the cells of line y before column end may be
@@ -108,12 +293,32 @@ func (s *Screen) Resize(width int, height int) {
 	if s.buf == nil {
 		s.buf = uv.NewRenderBuffer(width, height)
 	} else {
+		s.resizeTexts(width, height)
 		s.buf.Resize(width, height)
-		s.buf.Touched = nil
+		s.ClearTouched()
 	}
-	s.used = make([]int, s.buf.Height())
-	s.markAllUsed()
 	s.scroll = s.buf.Bounds()
+}
+
+// resizeTexts keeps what is known about the lines for a buffer about to get
+// another size: a line keeps its cells up to the narrower of the two widths,
+// and what it grows by is blank.
+func (s *Screen) resizeTexts(width, height int) {
+	narrower := width < s.buf.Width()
+	for y, t := range s.texts {
+		t.rendered, t.tail = "", width
+		if narrower && max(s.used[y], t.end) > width {
+			s.used[y] = min(s.used[y], width)
+			t.cut(0) // the new edge may blank a wide cell it cuts through
+		}
+	}
+
+	if have := len(s.used); height <= have {
+		s.used, s.texts = s.used[:height], s.texts[:height]
+	} else {
+		s.used = append(s.used, make([]int, height-have)...)
+		s.texts = append(s.texts, newRowTexts(height-have)...)
+	}
 }
 
 // Width returns the width of the screen.
@@ -133,19 +338,29 @@ func (s *Screen) ClearWithScrollback() {
 	if s.scrollback != nil {
 		// Save all lines that have content before clearing
 		for y := 0; y < s.buf.Height(); y++ {
-			line := s.buf.Line(y)
-			if line != nil && !s.isLineEmpty(line) {
-				s.scrollback.Push(line)
+			if line := s.buf.Line(y); !s.isLineEmpty(line[:s.used[y]]) {
+				s.pushLine(y)
 			}
 		}
 	}
 	s.Clear()
 }
 
+// pushLine adds line y to the scrollback.
+func (s *Screen) pushLine(y int) {
+	line, used := s.buf.Lines[y], s.used[y]
+	if s.scrollback.renderedSink != nil {
+		s.texts[y].fill(line, used)
+		s.scrollback.renderedSink(s.texts[y].text.RenderTrimmed())
+		return
+	}
+	s.scrollback.pushRow(line, used)
+}
+
 // isLineEmpty returns true if the line contains only empty/space cells.
 func (s *Screen) isLineEmpty(line uv.Line) bool {
-	for _, cell := range line {
-		if cell.Content != "" && cell.Content != " " {
+	for i := range line {
+		if c := &line[i]; c.Content != "" && c.Content != " " {
 			return false
 		}
 	}
@@ -167,14 +382,51 @@ func (s *Screen) FillArea(c *uv.Cell, area uv.Rectangle) {
 	if !s.reference && area.Min.X <= 0 && area.Max.X >= s.buf.Width() && (c == nil || c.Width <= 1) {
 		s.fillLines(c, area)
 	} else {
-		s.buf.FillArea(c, area)
-		if c != nil && !isPlainEmpty(c) {
-			for y := max(area.Min.Y, 0); y < min(area.Max.Y, s.buf.Height()); y++ {
-				s.markUsed(y, area.Max.X)
-			}
+		for y := max(area.Min.Y, 0); y < min(area.Max.Y, s.buf.Height()); y++ {
+			s.fillCells(c, y, max(area.Min.X, 0), min(area.Max.X, s.buf.Width()))
 		}
 	}
 	s.touchArea(area)
+}
+
+// fillCells fills the columns [x0, x1) of line y.
+func (s *Screen) fillCells(c *uv.Cell, y, x0, x1 int) {
+	if x0 >= x1 {
+		return
+	}
+
+	line, t := s.buf.Lines[y], s.texts[y]
+	plain := c == nil || isPlainEmpty(c)
+	same := x1 // the cells from here on are like c already
+	switch {
+	case s.reference:
+	case plain:
+		same = min(x1, s.used[y])
+	case x1 == len(line) && c.Width == 1 && line[x1-1] == *c:
+		same = min(x1, t.tail)
+	}
+
+	if x0 < same {
+		if line[x0].Width == 0 {
+			t.cut(0) // a wide cell cut in half
+		} else {
+			t.cut(x0)
+		}
+		if x1 == len(line) && (plain || c.Width == 1) {
+			t.tail = x0
+		} else {
+			t.tail = len(line)
+		}
+		s.buf.FillArea(c, uv.Rect(x0, y, same-x0, 1))
+	}
+
+	if plain {
+		return
+	}
+	s.markUsed(y, x1)
+	if c.Width == 1 {
+		t.setSame(line, x0, x1)
+	}
 }
 
 // fillLines fills whole lines at once, which needs none of the fixups for
@@ -189,8 +441,13 @@ func (s *Screen) fillLines(c *uv.Cell, area uv.Rectangle) {
 		used = 0
 	}
 	for y := max(area.Min.Y, 0); y < min(area.Max.Y, s.buf.Height()); y++ {
-		fillLine(s.buf.Lines[y], fill)
+		if used == 0 {
+			fillLine(s.buf.Lines[y][:s.used[y]], fill)
+		} else {
+			fillLine(s.buf.Lines[y], fill)
+		}
 		s.used[y] = used
+		s.texts[y].cutAll(0)
 	}
 }
 
@@ -353,7 +610,15 @@ func (s *Screen) InsertCell(n int) {
 
 	x, y := s.cur.X, s.cur.Y
 	s.buf.InsertCellArea(x, y, n, s.blankCell(), s.scroll)
-	s.markUsed(y, s.buf.Width())
+	s.shifted(y)
+}
+
+// shifted records that the cells of line y moved.
+func (s *Screen) shifted(y int) {
+	if y >= 0 && y < len(s.texts) {
+		s.markUsed(y, s.buf.Width())
+		s.texts[y].cutAll(s.buf.Width())
+	}
 }
 
 // DeleteCell deletes n cells at the cursor position moving cells to the left.
@@ -365,7 +630,7 @@ func (s *Screen) DeleteCell(n int) {
 
 	x, y := s.cur.X, s.cur.Y
 	s.buf.DeleteCellArea(x, y, n, s.blankCell(), s.scroll)
-	s.markUsed(y, s.buf.Width())
+	s.shifted(y)
 }
 
 // ScrollUp scrolls the content up n lines within the given region. Lines
@@ -428,6 +693,7 @@ func (s *Screen) insertLines(y, n int) {
 	if s.reference || !s.fullWidth() {
 		s.buf.InsertLineArea(y, n, s.blankCell(), scroll)
 		s.markAllUsed()
+		s.cutTexts()
 		return
 	}
 
@@ -456,13 +722,14 @@ func (s *Screen) deleteLines(y, n int) {
 	// during scroll up operations.
 	if fullWidth && s.scrollback != nil && y == scroll.Min.Y {
 		for i := range n {
-			s.scrollback.pushRow(s.buf.Lines[y+i], s.used[y+i])
+			s.pushLine(y + i)
 		}
 	}
 
 	if s.reference || !fullWidth {
 		s.buf.DeleteLineArea(y, n, s.blankCell(), scroll)
 		s.markAllUsed()
+		s.cutTexts()
 		return
 	}
 
@@ -491,11 +758,18 @@ func (s *Screen) rotateLines(top, bottom, n int) {
 	s.rotateUsed = append(s.rotateUsed[:0], used[:n]...)
 	copy(used, used[n:])
 	copy(used[len(used)-n:], s.rotateUsed)
+
+	texts := s.texts[top:bottom]
+	s.rotateTexts = append(s.rotateTexts[:0], texts[:n]...)
+	copy(texts, texts[n:])
+	copy(texts[len(texts)-n:], s.rotateTexts)
 }
 
 // blankLine fills line y with blank cells.
 func (s *Screen) blankLine(y int) {
-	line := s.buf.Lines[y]
+	line, t := s.buf.Lines[y], s.texts[y]
+	t.cutAll(0)
+	t.unread = 0
 	if c := s.blankCell(); c != nil {
 		// Cells that take the background color aren't empty.
 		fillLine(line, *c)
@@ -503,10 +777,7 @@ func (s *Screen) blankLine(y int) {
 		return
 	}
 	// Past the bound the line is empty already.
-	end := min(s.used[y], len(line))
-	for i := range line[:end] {
-		line[i] = uv.EmptyCell
-	}
+	fillLine(line[:s.used[y]], uv.EmptyCell)
 	s.used[y] = 0
 }
 
@@ -516,8 +787,19 @@ func isPlainEmpty(c *uv.Cell) bool {
 }
 
 // touchLines marks the lines in [top, bottom) as changed across the whole
-// width. It does what calling TouchLine for each line does.
+// width, for touchScrolled to put in the buffer's touched lines.
 func (s *Screen) touchLines(top, bottom int) {
+	if top == s.scrolledTop && bottom == s.scrolledBottom {
+		return
+	}
+	s.touchScrolled()
+	s.scrolledTop, s.scrolledBottom = top, bottom
+}
+
+// touchScrolled does what calling TouchLine for each line scrolled does.
+func (s *Screen) touchScrolled() {
+	top, bottom := s.scrolledTop, s.scrolledBottom
+	s.scrolledTop, s.scrolledBottom = 0, 0
 	b := s.buf
 	width := b.Width()
 	bottom = min(bottom, len(b.Lines))
@@ -543,9 +825,9 @@ func (s *Screen) blankCell() *uv.Cell {
 		return nil
 	}
 
-	c := uv.EmptyCell
-	c.Style.Bg = s.cur.Pen.Bg
-	return &c
+	s.blank = uv.EmptyCell
+	s.blank.Style.Bg = s.cur.Pen.Bg
+	return &s.blank
 }
 
 // touchArea marks all lines in the given area as touched.

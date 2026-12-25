@@ -1,6 +1,7 @@
 package cvt
 
 import (
+	"bytes"
 	"image/color"
 	"io"
 	"sync/atomic"
@@ -52,6 +53,12 @@ type Emulator struct {
 	grapheme []byte
 	// clusters interns the non-ASCII grapheme clusters printed.
 	clusters map[string]clusterInfo
+	// isolated is the last isolated character of each remainder, for the runs
+	// of them that rules and borders are.
+	isolated [64]struct {
+		r rune
+		clusterInfo
+	}
 
 	// The ANSI parser to use.
 	parser *ansi.Parser
@@ -143,14 +150,23 @@ func (e *Emulator) Touched() []*uv.LineData {
 
 // String returns a string representation of the underlying screen buffer.
 func (e *Emulator) String() string {
-	s := e.scr.buf.String()
-	return uv.TrimSpace(s)
+	lines := make(uv.Lines, len(e.scr.buf.Lines))
+	for y, line := range e.scr.buf.Lines {
+		lines[y] = line[:e.scr.used[y]] // the rest is blank, and trimmed
+	}
+	return uv.TrimSpace(lines.String())
 }
 
 // Render renders a snapshot of the terminal screen as a string with styles and
 // links encoded as ANSI escape codes.
 func (e *Emulator) Render() string {
-	return e.scr.buf.Render()
+	return e.scr.Render()
+}
+
+// RenderLine renders line y of the terminal screen as [Emulator.Render] does.
+// A line that has not changed since the last call returns the same string.
+func (e *Emulator) RenderLine(y int) string {
+	return e.scr.RenderLine(y)
 }
 
 var _ uv.Screen = (*Emulator)(nil)
@@ -302,27 +318,12 @@ func (e *Emulator) Write(p []byte) (n int, err error) {
 	}
 
 	for i := 0; i < len(p); {
-		// Runs of printable ASCII outside of any sequence are by far the most
-		// common input, and are printed without going through the parser one
-		// byte at a time.
+		// Text and control characters outside of any sequence are most of the
+		// input. They go around the parser, which takes one byte at a time.
 		if !e.reference && e.parser.State() == parser.GroundState {
-			if b := p[i]; printableASCII(rune(b)) {
-				j := i + 1
-				for j < len(p) && printableASCII(rune(p[j])) {
-					j++
-				}
-				e.printASCII(p[i:j])
-				i = j
+			if n := e.writeGround(p[i:]); n > 0 {
+				i += n
 				continue
-			} else if b >= 0xC2 && b <= 0xF4 {
-				// So is a complete, valid UTF-8 character, which the parser
-				// would collect a byte at a time and print the same way.
-				// Partial and invalid ones are left to the parser.
-				if r, n := utf8.DecodeRune(p[i:]); n > 1 {
-					e.handlePrint(r)
-					i += n
-					continue
-				}
 			}
 		}
 		e.parser.Advance(p[i])
@@ -335,6 +336,72 @@ func (e *Emulator) Write(p []byte) (n int, err error) {
 		e.flushGrapheme()
 	}
 	return len(p), nil
+}
+
+// writeGround handles what p, received in the ground state, starts with, and
+// returns its length. It returns 0 for what it leaves to the parser: partial
+// and invalid characters and the less common sequences.
+func (e *Emulator) writeGround(p []byte) int {
+	switch b := p[0]; {
+	case printableASCII(rune(b)):
+		n := asciiRun(p)
+		e.printASCII(p[:n], settles(p[n:]))
+		return n
+	case b == ansi.ESC:
+		return 0
+	case b < ansi.SP:
+		e.handleControl(b)
+		return 1
+	case b >= 0xC2 && b <= 0xF4:
+		r, n := utf8.DecodeRune(p)
+		if n == 1 {
+			return 0
+		}
+		if !isolatedRune(r) {
+			e.handlePrint(r)
+			return n
+		}
+		end := n // of a run of it, as rules and borders are
+		for bytes.HasPrefix(p[end:], p[:n]) {
+			end += n
+		}
+		if settles(p[end:]) {
+			e.printIsolated(r, end/n)
+			return end
+		}
+		if end > n { // all but the last one
+			end -= n
+			e.printIsolated(r, end/n)
+			return end
+		}
+		e.handlePrint(r)
+		return n
+	}
+	return 0
+}
+
+// settles reports whether nothing in p, which follows an isolated or a
+// printable ASCII character, can join its cluster.
+func settles(p []byte) bool {
+	switch {
+	case len(p) == 0: // the write ends the cluster
+		return true
+	case p[0] == ansi.ESC:
+		// A sequence ends the cluster once it is whole. One that breaks off
+		// may go on with a combining mark.
+		if len(p) < 2 || p[1] != '[' {
+			return false
+		}
+		i := 2
+		for i < len(p) && p[i] >= '0' && p[i] <= '?' {
+			i++
+		}
+		return i < len(p) && p[i] >= '@' && p[i] <= '~'
+	case p[0] < utf8.RuneSelf:
+		return true
+	}
+	r, _ := utf8.DecodeRune(p)
+	return isolatedRune(r)
 }
 
 // WriteString writes a string to the terminal output buffer.

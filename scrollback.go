@@ -20,6 +20,8 @@ type Scrollback struct {
 	head     int
 	maxLines int
 	sink     func(uv.Line)
+	// renderedSink is sink for the lines a screen scrolls off, rendered.
+	renderedSink func(string)
 }
 
 // NewScrollback creates a new scrollback buffer with the given maximum number of lines.
@@ -93,6 +95,17 @@ func (s *Scrollback) pushRow(line uv.Line, used int) {
 func (s *Scrollback) SetSink(fn func(uv.Line)) {
 	if s != nil {
 		s.sink = fn
+	}
+}
+
+// SetRenderedSink is [Scrollback.SetSink] for a caller that stores lines as
+// text: fn gets each line the screen scrolls off with its styles and links
+// encoded as ANSI escape codes, without the blanks at its end. The screen has
+// most of that text already, so it costs less than rendering the line's cells.
+// Lines given to [Scrollback.Push] still go to the other sink or the buffer.
+func (s *Scrollback) SetRenderedSink(fn func(string)) {
+	if s != nil {
+		s.renderedSink = fn
 	}
 }
 

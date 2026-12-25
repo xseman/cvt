@@ -3,6 +3,7 @@ package cvt
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"slices"
 	"testing"
@@ -87,6 +88,7 @@ func fuzzStream(r *rand.Rand, tokens int) []byte {
 			}[r.IntN(16)])
 		case 19:
 			fmt.Fprintf(&b, "\x1b]0;title %d\x07", r.IntN(100))
+			b.WriteString([]string{"\x1b]8;id=1;https://example.com\x1b\\", "\x1b]8;;\x07"}[r.IntN(2)])
 		case 20:
 			fmt.Fprintf(&b, "\x1b[%db", r.IntN(20))
 		case 21:
@@ -177,6 +179,9 @@ func TestFastPathsMatchReference(t *testing.T) {
 				if msg := checkUsedBounds(e); msg != "" {
 					t.Fatalf("seed %d: after writing %q: %s", seed, chunk, msg)
 				}
+				if msg := checkTexts(e, r.IntN(2) == 0); msg != "" {
+					t.Fatalf("seed %d: after writing %q: %s", seed, chunk, msg)
+				}
 				if e.autoWrap != e.isModeSet(ansi.ModeAutoWrap) ||
 					e.lineFeedNewLine != e.isModeSet(ansi.ModeLineFeedNewLine) ||
 					e.originMode != e.isModeSet(ansi.ModeOrigin) {
@@ -185,6 +190,49 @@ func TestFastPathsMatchReference(t *testing.T) {
 			}
 		}
 	}
+}
+
+// FuzzFastPaths checks that any bytes, cut into writes anywhere, leave an
+// emulator that takes the fast paths as they leave one that doesn't: the same
+// cells, cursor and modes, the same lines for the scrollback, and a kept text
+// that is what the cells render to.
+func FuzzFastPaths(f *testing.F) {
+	for seed := range uint64(8) {
+		f.Add(fuzzStream(rand.New(rand.NewPCG(seed, 1)), 60), uint8(20), uint8(6), uint8(seed*9))
+	}
+	f.Add([]byte("a\x1b[\u0301b\x1b[1\a;2m─\x1b[5b\x1b[38;2;1:2;3;4mc\x1b]8;;x\x1b\\d"), uint8(5), uint8(3), uint8(3))
+	f.Add([]byte("\x1b[41m\x1b[K世世\r\x1b[42mx\x1b[K\x1b[3G\x1b[41m\x1b[K\x1b[?1049h\x1bc"), uint8(9), uint8(2), uint8(0))
+
+	f.Fuzz(func(t *testing.T, stream []byte, w, h, chunk uint8) {
+		if len(stream) > 4096 {
+			return
+		}
+		fast, ref := NewEmulator(1+int(w)%80, 1+int(h)%24), newReferenceEmulator(1+int(w)%80, 1+int(h)%24)
+		var got, want []string
+		fast.Scrollback().SetRenderedSink(func(line string) { got = append(got, line) })
+		ref.Scrollback().SetSink(func(line uv.Line) { want = append(want, line.Render()) })
+		for _, e := range []*Emulator{fast, ref} {
+			go func() { _, _ = io.Copy(io.Discard, e) }() // the answers to queries
+			defer func() { _ = e.Close() }()
+		}
+
+		for i, part := range slices.Collect(slices.Chunk(stream, max(int(chunk), 1))) {
+			_, _ = fast.Write(part)
+			_, _ = ref.Write(part)
+			if msg := compareEmulators(fast, ref); msg != "" {
+				t.Fatalf("after %q: %s", part, msg)
+			}
+			if msg := checkUsedBounds(fast); msg != "" {
+				t.Fatalf("after %q: %s", part, msg)
+			}
+			if msg := checkTexts(fast, i%3 == 0); msg != "" {
+				t.Fatalf("after %q: %s", part, msg)
+			}
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("scrolled off %q, want %q", got, want)
+		}
+	})
 }
 
 // screenSnapshot is the active screen of an emulator at some point.
@@ -275,6 +323,40 @@ func compareEmulators(a, b *Emulator) string {
 		return fmt.Sprintf("pending cluster: %q != %q", a.grapheme, b.grapheme)
 	case a.parser.State() != b.parser.State():
 		return "parser state differs"
+	}
+	return ""
+}
+
+// checkTexts checks that the text kept of every line, the whole screen's when
+// render is set, is what rendering its cells gives.
+func checkTexts(e *Emulator, render bool) string {
+	for i := range e.scrs {
+		scr := &e.scrs[i]
+		if len(scr.texts) != scr.Height() {
+			return fmt.Sprintf("screen %d: %d texts for %d lines", i, len(scr.texts), scr.Height())
+		}
+		for y, line := range scr.buf.Lines {
+			row := scr.texts[y]
+			if got, want := row.text.Render(0), line[:row.end].Render(); got != want {
+				return fmt.Sprintf("screen %d: the text of line %d up to %d is %q, want %q", i, y, row.end, got, want)
+			}
+			for x := row.tail; x < len(line); x++ {
+				if line[x] != line[len(line)-1] {
+					return fmt.Sprintf("screen %d: cell %d,%d is %#v, not like the last one, but the tail starts at %d", i, x, y, line[x], row.tail)
+				}
+			}
+			for _, mark := range row.marks {
+				if got, want := mark.text.Render(0), line[:mark.end].Render(); got != want {
+					return fmt.Sprintf("screen %d: the text of line %d back to %d is %q, want %q", i, y, mark.end, got, want)
+				}
+			}
+			if !render && row.rendered == "" {
+				continue
+			}
+			if got, want := scr.RenderLine(y), line.Render(); got != want {
+				return fmt.Sprintf("screen %d: line %d rendered %q, want %q", i, y, got, want)
+			}
+		}
 	}
 	return ""
 }
